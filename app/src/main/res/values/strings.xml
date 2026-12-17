@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Snatch</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">Let\'s get started</string>
+    <string name="onboarding_subtitle">Share, extract, and save media cleanly.</string>
+    <string name="onboarding_row_1">You\'re in full control of video quality, audio format, and storage paths at any time.</string>
+    <string name="onboarding_row_2">Downloads save directly to Downloads/Snatch and sync automatically with your Gallery.</string>
+    <string name="onboarding_row_3">Runs 100% locally on your device via yt-dlp with one-tap engine updates—no external servers.</string>
+    <string name="onboarding_footer">Notification permission is used to keep background downloads alive. Configure storage or update engine anytime.</string>
+    <string name="onboarding_cta">Get started</string>
+
+    <!-- Home & Drop Box -->
+    <string name="hint_paste_or_share">Paste or share a link</string>
+    <string name="hint_paste_another">Paste another link</string>
+    <string name="drop_box_title">Tap to paste or drop your link</string>
+    <string name="drop_box_subtitle">Supports YouTube, X, Instagram, TikTok &amp; more</string>
+    <string name="action_type_url">Type URL</string>
+    <string name="fetching_formats">Fetching available formats…</string>
+    <string name="available_formats_label">Tap a format to download</string>
+    <string name="suggestion_paste_hd">Paste link for 1080p HD MP4</string>
+    <string name="suggestion_extract_m4a">Extract clean M4A audio from link</string>
+
+    <!-- Presets -->
+    <string name="preset_best_mp4">Best MP4</string>
+    <string name="preset_best_mp4_sub">1080p</string>
+    <string name="preset_fast_720">720p Fast</string>
+    <string name="preset_fast_720_sub">MP4</string>
+    <string name="preset_audio_m4a">Audio M4A</string>
+    <string name="preset_audio_m4a_sub">AAC</string>
+
+    <!-- Actions & Status -->
+    <string name="action_open">Open</string>
+    <string name="action_share">Share</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="update_engine_nightly">Update Engine (Nightly)</string>
+    <string name="instant_share_title">Instant Share Auto-Download</string>
+    <string name="instant_share_desc">Skip format picker when sharing links</string>
+    <string name="clipboard_detect_title">Auto-Detect Copied Links</string>
+    <string name="clipboard_detect_desc">Offer to inspect links on clipboard</string>
+    <string name="wifi_only_title">Wi-Fi Only Downloads</string>
+    <string name="wifi_only_desc">Skip mobile data for downloads</string>
+    <string name="clipboard_banner_title">Copied link detected</string>
+    <string name="tap_title_to_rename">Tap title to rename before downloading</string>
+    <string name="search_history_hint">Search history…</string>
+    <string name="clear_history">Clear</string>
+    <string name="no_matching_history">No matching downloads</string>
+    <string name="import_cookies">Import cookies.txt</string>
+    <string name="clear_cookies">Clear cookies</string>
+    <string name="download_history">Download History</string>
+    <string name="no_history">No downloads yet</string>
+    <string name="dev_website_label">www.atulsahu.in</string>
+    <string name="dev_github_label">GitHub: AtulSahu778</string>
+    <string name="check_app_updates">Check App Update</string>
+    <string name="all_app_versions">All Versions</string>
+</resources>

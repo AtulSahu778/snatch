@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="surface_white">#FFFFFF</color>
+    <color name="surface_card_solid">#FFFFFF</color>
+    <color name="surface_glass">#E6FFFFFF</color>
+    <color name="surface_glass_card">#F2FFFFFF</color>
+    <color name="surface_bubble">#D9FFFFFF</color>
+    <color name="glass_border_light">#40FFFFFF</color>
+    <color name="glass_border_subtle">#E2E8F0</color>
+    <color name="glass_stroke_soft">#18000000</color>
+    <color name="drop_zone_border">#93C5FD</color>
+    <color name="sheet_handle">#CBD5E1</color>
+
+    <color name="sky_glow_start">#FFFFFF</color>
+    <color name="sky_glow_mid">#F5FAFF</color>
+    <color name="sky_glow_deep">#A8D4FF</color>
+    <color name="share_sheet_end">#B5DAFF</color>
+    <color name="mint_glow_deep">#9EEAC8</color>
+    <color name="mint_glow_soft">#D9F7EA</color>
+    <color name="mint_pill_tint">#E8FAF2</color>
+
+    <color name="text_primary">#1A1C1E</color>
+    <color name="text_secondary">#5F6368</color>
+    <color name="text_variant">#6B7280</color>
+
+    <color name="accent_blue_dot">#3B82F6</color>
+    <color name="accent_chip_blue">#E3F0FF</color>
+    <color name="accent_stop_gray">#E5E7EB</color>
+    <color name="accent_amber_badge">#E07A00</color>
+    <color name="accent_mint_text">#0F766E</color>
+    <color name="accent_error">#DC2626</color>
+    <color name="accent_error_bg">#FEE2E2</color>
+    <color name="scrim_dim">#66000000</color>
+</resources>
