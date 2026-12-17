@@ -47,13 +47,6 @@ class AppPreferences(context: Context) {
         get() = prefs.getString(KEY_TREE_LABEL, null)
         set(value) = prefs.edit().putString(KEY_TREE_LABEL, value?.takeIf { it.isNotBlank() }).apply()
 
-    var githubRepo: String
-        get() = prefs.getString(KEY_GITHUB_REPO, DEFAULT_GITHUB_REPO) ?: DEFAULT_GITHUB_REPO
-        set(value) = prefs.edit().putString(
-            KEY_GITHUB_REPO,
-            value.trim().ifBlank { DEFAULT_GITHUB_REPO }
-        ).apply()
-
     companion object {
         private const val PREFS_NAME = "linkgrabber_prefs"
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
@@ -65,7 +58,5 @@ class AppPreferences(context: Context) {
         private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_TREE_URI = "custom_tree_uri"
         private const val KEY_TREE_LABEL = "custom_tree_label"
-        private const val KEY_GITHUB_REPO = "github_repo"
-        const val DEFAULT_GITHUB_REPO = "AtulSahu778/snatch"
     }
 }

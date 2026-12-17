@@ -5,9 +5,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.text.Editable
 import android.text.InputType
-import android.text.TextWatcher
 import android.view.DragEvent
 import android.view.View
 import android.view.animation.OvershootInterpolator
@@ -16,7 +14,6 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -24,7 +21,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
-import com.linkgrabber.app.BuildConfig
 import com.linkgrabber.app.R
 import com.linkgrabber.app.data.AppPreferences
 import com.linkgrabber.app.data.DownloadHistoryStore
@@ -44,7 +40,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
  * Unified Home & Downloads screen:
@@ -67,15 +62,6 @@ class MainActivity : AppCompatActivity() {
     private var isMintGlowActive = false
     private var hasActiveRunningTask = false
     private var hasAnyTasks = false
-    private var allHistoryItems: List<HistoryItem> = emptyList()
-    private var historyQuery: String = ""
-    private var historyFilter: DownloadHistoryStore.HistoryFilter = DownloadHistoryStore.HistoryFilter.ALL
-
-    private val cookiesPickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) importCookiesUri(uri)
-    }
 
     private val folderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -519,19 +505,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         d.tvDrawerEngineVersion.text = "yt-dlp engine: ${DownloadEngine.getVersionName(this)}"
-        d.tvDrawerAppVersion.text = "Snatch v${BuildConfig.VERSION_NAME}"
-        AppUpdateUiHelper.checkSilently(lifecycleScope, d.tvDrawerUpdateBadge, d.btnDrawerCheckAppUpdate)
-
-        d.btnDrawerCheckAppUpdate.setOnClickListener {
-            AppUpdateUiHelper.openUpdatesDialog(this, lifecycleScope, expandPrevious = false)
-        }
-        d.btnDrawerAllVersions.setOnClickListener {
-            AppUpdateUiHelper.openUpdatesDialog(this, lifecycleScope, expandPrevious = true)
-        }
         d.switchDrawerInstantShare.isChecked = prefs.isInstantShareMode
         d.switchDrawerClipboardDetect.isChecked = prefs.isClipboardAutoDetect
         d.switchDrawerWifiOnly.isChecked = prefs.isWifiOnly
-        d.btnDrawerClearCookies.visibility = if (prefs.cookiesFilePath != null) View.VISIBLE else View.GONE
 
         d.btnDrawerUpdateEngine.setOnClickListener { runNightlyUpdate() }
 
@@ -547,20 +523,6 @@ class MainActivity : AppCompatActivity() {
         d.switchDrawerWifiOnly.setOnCheckedChangeListener { _, isChecked ->
             prefs.isWifiOnly = isChecked
         }
-
-        d.btnDrawerImportCookies.setOnClickListener {
-            cookiesPickerLauncher.launch(arrayOf("text/plain", "*/*"))
-        }
-
-        d.btnDrawerClearCookies.setOnClickListener {
-            prefs.cookiesFilePath?.let { runCatching { File(it).delete() } }
-            prefs.cookiesFilePath = null
-            d.btnDrawerClearCookies.visibility = View.GONE
-            Toast.makeText(this, "Cookies cleared", Toast.LENGTH_SHORT).show()
-        }
-
-        updateSubfolderButtonLabel()
-        d.btnDrawerSubfolder.setOnClickListener { showSubfolderDialog() }
 
         updateFolderButtons()
         d.btnDrawerSaveFolder.setOnClickListener {
@@ -582,41 +544,12 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
-        d.etHistorySearch.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                historyQuery = s?.toString().orEmpty()
-                renderFilteredHistory()
-            }
-        })
-
-        d.chipHistoryAll.setOnClickListener {
-            historyFilter = DownloadHistoryStore.HistoryFilter.ALL
-            updateHistoryFilterChips()
-            renderFilteredHistory()
-        }
-        d.chipHistoryVideo.setOnClickListener {
-            historyFilter = DownloadHistoryStore.HistoryFilter.VIDEO
-            updateHistoryFilterChips()
-            renderFilteredHistory()
-        }
-        d.chipHistoryAudio.setOnClickListener {
-            historyFilter = DownloadHistoryStore.HistoryFilter.AUDIO
-            updateHistoryFilterChips()
-            renderFilteredHistory()
-        }
-        updateHistoryFilterChips()
-
         historyAdapter = HistoryAdapter(
             onOpen = { item -> openMedia(item.uriString, item.mimeType) },
             onDelete = { item -> deleteHistoryItem(item) }
         )
         d.rvHistory.layoutManager = LinearLayoutManager(this)
         d.rvHistory.adapter = historyAdapter
-
-        d.tvDrawerWebsite.setOnClickListener { openExternalUrl("https://www.atulsahu.in") }
-        d.tvDrawerGithub.setOnClickListener { openExternalUrl("https://github.com/AtulSahu778") }
     }
 
     private fun openExternalUrl(url: String) {
@@ -657,10 +590,11 @@ class MainActivity : AppCompatActivity() {
 
                 launch {
                     historyStore.items.collect { items ->
-                        allHistoryItems = items
+                        historyAdapter.submitList(items)
                         binding.drawerContent.btnDrawerClearHistory.visibility =
                             if (items.isEmpty()) View.GONE else View.VISIBLE
-                        renderFilteredHistory()
+                        binding.drawerContent.tvNoHistory.visibility =
+                            if (items.isEmpty()) View.VISIBLE else View.GONE
                     }
                 }
             }
@@ -711,33 +645,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun importCookiesUri(uri: Uri) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            val dest = File(filesDir, "cookies.txt")
-            val ok = runCatching {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { out -> input.copyTo(out) }
-                } ?: throw IllegalStateException("Cannot read selected file")
-                true
-            }.getOrDefault(false)
-
-            withContext(Dispatchers.Main) {
-                if (ok) {
-                    prefs.cookiesFilePath = dest.absolutePath
-                    binding.drawerContent.btnDrawerClearCookies.visibility = View.VISIBLE
-                    Toast.makeText(this@MainActivity, "cookies.txt imported", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@MainActivity, "Failed to import cookies.txt", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    private fun updateSubfolderButtonLabel() {
-        binding.drawerContent.btnDrawerSubfolder.text =
-            prefs.customSubfolder?.let { "Subfolder: $it" } ?: "Set save subfolder"
-    }
-
     private fun updateFolderButtons() {
         val label = prefs.customTreeLabel
         binding.drawerContent.btnDrawerSaveFolder.text = if (label != null) {
@@ -757,56 +664,6 @@ class MainActivity : AppCompatActivity() {
         prefs.customTreeLabel = seg ?: "Custom folder"
         updateFolderButtons()
         Toast.makeText(this, "Save folder updated", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun updateHistoryFilterChips() {
-        val d = binding.drawerContent
-        val chips = listOf(
-            d.chipHistoryAll to DownloadHistoryStore.HistoryFilter.ALL,
-            d.chipHistoryVideo to DownloadHistoryStore.HistoryFilter.VIDEO,
-            d.chipHistoryAudio to DownloadHistoryStore.HistoryFilter.AUDIO
-        )
-        val blue = ContextCompat.getColor(this, R.color.accent_blue_dot)
-        val secondary = ContextCompat.getColor(this, R.color.text_secondary)
-        for ((chip, kind) in chips) {
-            val active = historyFilter == kind
-            chip.setBackgroundResource(if (active) R.drawable.bg_chip_blue else R.drawable.bg_chip_gray)
-            chip.setTextColor(if (active) blue else secondary)
-            chip.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        }
-    }
-
-    private fun renderFilteredHistory() {
-        val filtered = DownloadHistoryStore.filterItems(allHistoryItems, historyQuery, historyFilter)
-        historyAdapter.submitList(filtered)
-        val tvEmpty = binding.drawerContent.tvNoHistory
-        if (filtered.isEmpty()) {
-            tvEmpty.visibility = View.VISIBLE
-            tvEmpty.text = if (allHistoryItems.isEmpty()) {
-                getString(R.string.no_history)
-            } else {
-                getString(R.string.no_matching_history)
-            }
-        } else {
-            tvEmpty.visibility = View.GONE
-        }
-    }
-
-    private fun showSubfolderDialog() {
-        val input = EditText(this).apply {
-            hint = "e.g. Reels or Music (leave empty for default)"
-            setText(prefs.customSubfolder.orEmpty())
-            setPadding(48, 32, 48, 32)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Download Subfolder")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
-                prefs.customSubfolder = input.text?.toString()?.trim()
-                updateSubfolderButtonLabel()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun openMedia(uriString: String?, mimeType: String) {

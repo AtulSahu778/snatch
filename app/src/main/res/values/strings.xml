@@ -46,15 +46,9 @@
     <string name="wifi_only_desc">Skip mobile data for downloads</string>
     <string name="clipboard_banner_title">Copied link detected</string>
     <string name="tap_title_to_rename">Tap title to rename before downloading</string>
-    <string name="search_history_hint">Search history…</string>
     <string name="clear_history">Clear</string>
-    <string name="no_matching_history">No matching downloads</string>
-    <string name="import_cookies">Import cookies.txt</string>
-    <string name="clear_cookies">Clear cookies</string>
     <string name="download_history">Download History</string>
     <string name="no_history">No downloads yet</string>
     <string name="dev_website_label">www.atulsahu.in</string>
     <string name="dev_github_label">GitHub: AtulSahu778</string>
-    <string name="check_app_updates">Check App Update</string>
-    <string name="all_app_versions">All Versions</string>
 </resources>
