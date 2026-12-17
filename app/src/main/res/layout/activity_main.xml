@@ -307,7 +307,7 @@
                     android:background="@drawable/bg_card_result"
                     android:elevation="4dp"
                     android:orientation="vertical"
-                    android:padding="16dp"
+                    android:padding="18dp"
                     android:visibility="gone">
 
                     <LinearLayout
@@ -406,9 +406,9 @@
 
                             <com.google.android.material.imageview.ShapeableImageView
                                 android:id="@+id/ivPreviewThumb"
-                                android:layout_width="84dp"
-                                android:layout_height="56dp"
-                                android:layout_marginEnd="12dp"
+                                android:layout_width="96dp"
+                                android:layout_height="60dp"
+                                android:layout_marginEnd="14dp"
                                 android:background="@color/glass_border_subtle"
                                 android:scaleType="centerCrop"
                                 android:visibility="gone"
@@ -428,50 +428,40 @@
                                     android:clickable="true"
                                     android:ellipsize="end"
                                     android:focusable="true"
+                                    android:lineSpacingExtra="2dp"
                                     android:maxLines="2"
                                     android:textColor="@color/text_primary"
-                                    android:textSize="14.5sp"
+                                    android:textSize="15sp"
                                     android:textStyle="bold" />
 
                                 <TextView
                                     android:id="@+id/tvPreviewMeta"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
+                                    android:layout_marginTop="4dp"
                                     android:ellipsize="end"
                                     android:maxLines="1"
                                     android:textColor="@color/text_secondary"
                                     android:textSize="12sp" />
-
-                                <TextView
-                                    android:id="@+id/tvPreviewRenameHint"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/tap_title_to_rename"
-                                    android:textColor="@color/accent_blue_dot"
-                                    android:textSize="11sp" />
                             </LinearLayout>
 
                             <ImageButton
                                 android:id="@+id/btnPreviewClose"
-                                android:layout_width="32dp"
-                                android:layout_height="32dp"
+                                android:layout_width="34dp"
+                                android:layout_height="34dp"
                                 android:layout_marginStart="6dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/action_cancel"
-                                android:padding="6dp"
+                                android:padding="7dp"
                                 android:src="@drawable/ic_close" />
                         </LinearLayout>
 
-                        <TextView
-                            android:id="@+id/tvPreviewFormatsLabel"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:text="@string/available_formats_label"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="12sp" />
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginTop="14dp"
+                            android:layout_marginBottom="4dp"
+                            android:background="@color/glass_border_subtle" />
 
                         <com.google.android.material.checkbox.MaterialCheckBox
                             android:id="@+id/cbIncludeSubtitles"

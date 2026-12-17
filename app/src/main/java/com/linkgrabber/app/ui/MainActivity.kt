@@ -254,7 +254,6 @@ class MainActivity : AppCompatActivity() {
         customPreviewTitle = preview.title
         binding.tvPreviewTitle.text = preview.title
         binding.tvPreviewTitle.setOnClickListener { showRenameTitleDialog() }
-        binding.tvPreviewRenameHint.setOnClickListener { showRenameTitleDialog() }
         val dur = UrlExtractor.formatDuration(preview.durationSeconds)
         val alreadySaved = historyStore.findByUrl(preview.url) != null
         val playlistInfo = if (preview.playlistEntries.isNotEmpty()) "${preview.playlistEntries.size} videos" else null
@@ -277,7 +276,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         val isPlaylistOnly = preview.playlistEntries.isNotEmpty()
-        binding.tvPreviewFormatsLabel.visibility = if (isPlaylistOnly) View.GONE else View.VISIBLE
         binding.btnSelectPlaylistVideos.visibility = if (isPlaylistOnly) View.VISIBLE else View.GONE
         binding.btnSelectPlaylistVideos.text = "Select Videos (${preview.playlistEntries.size})"
         binding.btnSelectPlaylistVideos.setOnClickListener {

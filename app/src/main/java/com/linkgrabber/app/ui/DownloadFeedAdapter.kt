@@ -90,6 +90,7 @@ class DownloadFeedAdapter(
             item.stage == TaskStage.SAVING
         val stageColorRes = when {
             item.stage == TaskStage.FAILED -> R.color.accent_error
+            item.stage == TaskStage.COMPLETED -> R.color.accent_mint_text
             isCancellable -> R.color.accent_blue_dot
             else -> R.color.text_secondary
         }
@@ -105,7 +106,13 @@ class DownloadFeedAdapter(
                 item.stage == TaskStage.QUEUED
             if (!b.progressBar.isIndeterminate) {
                 b.progressBar.setProgressCompat(item.progressPercent, true)
+                b.tvCardPercent.visibility = View.VISIBLE
+                b.tvCardPercent.text = "${item.progressPercent}%"
+            } else {
+                b.tvCardPercent.visibility = View.GONE
             }
+        } else {
+            b.tvCardPercent.visibility = View.GONE
         }
 
         b.completedActionsRow.visibility = if (item.stage == TaskStage.COMPLETED) View.VISIBLE else View.GONE

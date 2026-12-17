@@ -58,8 +58,9 @@ object MediaBatchHelper {
     private fun buildSectionHeader(context: Context, title: String, topMarginDp: Int): TextView {
         val density = context.resources.displayMetrics.density
         return TextView(context).apply {
-            text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            text = title.uppercase()
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            letterSpacing = 0.05f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             layoutParams = LinearLayout.LayoutParams(
@@ -67,7 +68,7 @@ object MediaBatchHelper {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = (topMarginDp * density).toInt()
-                bottomMargin = (2 * density).toInt()
+                bottomMargin = (4 * density).toInt()
                 marginStart = (4 * density).toInt()
             }
         }
