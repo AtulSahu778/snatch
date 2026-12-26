@@ -109,6 +109,21 @@ class YouTubeFallbackTest {
             }
         """.trimIndent()
         assertNull(YouTubeFallback.parsePlayerResponse("https://youtu.be/dQw4w9WgXcQ", cipherOnlyJson))
-        assertFalse(YouTubeFallback.ANDROID_VR_USER_AGENT.isBlank())
+        assertEquals("VISIONOS", YouTubeFallback.DEFAULT_CLIENTS.first().name)
+        assertEquals("IOS_PRODUCER", YouTubeFallback.DEFAULT_CLIENTS[1].name)
+        assertFalse(YouTubeFallback.VISIONOS_CLIENT.userAgent.isBlank())
+        assertFalse(YouTubeFallback.IOS_PRODUCER_CLIENT.userAgent.isBlank())
+    }
+
+    @Test
+    fun buildPlayerPayload_includesClientMetadataAndCheckOkFlags() {
+        val payload = YouTubeFallback.buildPlayerPayload("dQw4w9WgXcQ", YouTubeFallback.VISIONOS_CLIENT)
+        val root = org.json.JSONObject(payload)
+        assertEquals("dQw4w9WgXcQ", root.getString("videoId"))
+        assertTrue(root.getBoolean("contentCheckOk"))
+        assertTrue(root.getBoolean("racyCheckOk"))
+        val client = root.getJSONObject("context").getJSONObject("client")
+        assertEquals("VISIONOS", client.getString("clientName"))
+        assertEquals(YouTubeFallback.VISIONOS_CLIENT.clientVersion, client.getString("clientVersion"))
     }
 }

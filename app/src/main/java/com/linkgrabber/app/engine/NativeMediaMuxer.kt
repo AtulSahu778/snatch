@@ -15,6 +15,7 @@ import kotlin.math.max
  */
 object NativeMediaMuxer {
     private const val DEFAULT_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB
+    private const val MAX_BUFFER_SIZE = 8 * 1024 * 1024 // 8 MB
 
     fun mux(
         videoFile: File,
@@ -44,14 +45,14 @@ object NativeMediaMuxer {
             val maxInput = max(
                 videoFormat.getIntegerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, DEFAULT_BUFFER_SIZE),
                 audioFormat.getIntegerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, DEFAULT_BUFFER_SIZE)
-            ).coerceAtLeast(DEFAULT_BUFFER_SIZE)
+            ).coerceIn(DEFAULT_BUFFER_SIZE, MAX_BUFFER_SIZE)
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val outVideoTrack = muxer.addTrack(videoFormat)
             val outAudioTrack = muxer.addTrack(audioFormat)
             muxer.start()
 
-            val buffer = ByteBuffer.allocate(maxInput)
+            val buffer = ByteBuffer.allocateDirect(maxInput)
             copyTrack(videoExtractor, muxer, outVideoTrack, buffer, isCancelled)
             copyTrack(audioExtractor, muxer, outAudioTrack, buffer, isCancelled)
         } finally {
@@ -82,13 +83,13 @@ object NativeMediaMuxer {
             val audioFormat = extractor.getTrackFormat(audioTrackIdx)
             val maxInput = audioFormat
                 .getIntegerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, DEFAULT_BUFFER_SIZE)
-                .coerceAtLeast(DEFAULT_BUFFER_SIZE)
+                .coerceIn(DEFAULT_BUFFER_SIZE, MAX_BUFFER_SIZE)
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val outAudioTrack = muxer.addTrack(audioFormat)
             muxer.start()
 
-            val buffer = ByteBuffer.allocate(maxInput)
+            val buffer = ByteBuffer.allocateDirect(maxInput)
             copyTrack(extractor, muxer, outAudioTrack, buffer, isCancelled)
         } finally {
             runCatching { muxer?.stop() }

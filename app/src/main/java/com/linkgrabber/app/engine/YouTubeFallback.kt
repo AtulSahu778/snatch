@@ -8,71 +8,137 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Fast-path extractor for public YouTube videos/shorts using Innertube ANDROID_VR player JSON.
- * Avoids ~15-25s Python/yt-dlp webpage + base.js player solving overhead and returns
- * direct stream URLs with exact contentLength sizes in ~1 second.
+ * Fast-path extractor for public YouTube videos/shorts using Innertube clients that do not
+ * require a JS player or PO token (aligned with yt-dlp 2026.12.12: VISIONOS primary,
+ * IOS_PRODUCER fallback for H.264/AAC & Made-for-Kids videos).
  * Falls back transparently to yt-dlp when a video requires cookies or signature deciphering.
  */
 object YouTubeFallback {
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
-    internal const val ANDROID_VR_USER_AGENT =
-        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    private const val YOUTUBE_ORIGIN = "https://www.youtube.com"
+
+    internal data class InnertubeClient(
+        val name: String,
+        val clientNameHeader: String,
+        val clientVersion: String,
+        val deviceMake: String,
+        val deviceModel: String,
+        val osName: String,
+        val osVersion: String,
+        val userAgent: String
+    )
+
+    internal val VISIONOS_CLIENT = InnertubeClient(
+        name = "VISIONOS",
+        clientNameHeader = "101",
+        clientVersion = "1.02",
+        deviceMake = "Apple",
+        deviceModel = "RealityDevice17,1",
+        osName = "visionOS",
+        osVersion = "26.5.23O471",
+        userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    )
+
+    internal val IOS_PRODUCER_CLIENT = InnertubeClient(
+        name = "IOS_PRODUCER",
+        clientNameHeader = "92",
+        clientVersion = "0.147.945",
+        deviceMake = "Apple",
+        deviceModel = "iPhone16,2",
+        osName = "iPhone",
+        osVersion = "18.3.2.22D82",
+        userAgent = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    )
+
+    internal val DEFAULT_CLIENTS: List<InnertubeClient> = listOf(
+        VISIONOS_CLIENT,
+        IOS_PRODUCER_CLIENT
+    )
+
+    internal val ANDROID_VR_USER_AGENT: String
+        get() = VISIONOS_CLIENT.userAgent
+
     private val VIDEO_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
     private val CODEC_REGEX = Regex("""codecs="([^"]+)"""")
 
     fun extractVideoId(url: String): String? {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
         val host = uri.host?.lowercase().orEmpty()
-        if (!host.contains("youtube.com") && !host.contains("youtu.be")) return null
+        if (!host.contains("youtube.com") && !host.contains("youtu.be") && !host.contains("youtube-nocookie.com")) {
+            return null
+        }
 
+        val path = uri.encodedPath.orEmpty()
         val candidate = when {
             host.contains("youtu.be") -> uri.pathSegments.firstOrNull()
-            uri.encodedPath?.contains("/shorts/", ignoreCase = true) == true -> {
-                val idx = uri.pathSegments.indexOfFirst { it.equals("shorts", ignoreCase = true) }
-                uri.pathSegments.getOrNull(idx + 1)
-            }
-            uri.encodedPath?.contains("/live/", ignoreCase = true) == true -> {
-                val idx = uri.pathSegments.indexOfFirst { it.equals("live", ignoreCase = true) }
-                uri.pathSegments.getOrNull(idx + 1)
-            }
-            uri.encodedPath?.contains("/embed/", ignoreCase = true) == true -> {
-                val idx = uri.pathSegments.indexOfFirst { it.equals("embed", ignoreCase = true) }
-                uri.pathSegments.getOrNull(idx + 1)
-            }
+            path.contains("/shorts/", ignoreCase = true) -> pathSegmentAfter(uri, "shorts")
+            path.contains("/live/", ignoreCase = true) -> pathSegmentAfter(uri, "live")
+            path.contains("/embed/", ignoreCase = true) -> pathSegmentAfter(uri, "embed")
+            path.contains("/v/", ignoreCase = true) -> pathSegmentAfter(uri, "v")
             else -> uri.getQueryParameter("v")
         }
         return candidate?.trim()?.takeIf { VIDEO_ID_REGEX.matches(it) }
     }
 
-    fun fetchPreview(originalUrl: String): MediaPreview? {
-        val videoId = extractVideoId(originalUrl) ?: return null
-        val jsonText = requestPlayerJson(videoId) ?: return null
-        return parsePlayerResponse(originalUrl, jsonText)
+    private fun pathSegmentAfter(uri: Uri, segment: String): String? {
+        val idx = uri.pathSegments.indexOfFirst { it.equals(segment, ignoreCase = true) }
+        return if (idx >= 0) uri.pathSegments.getOrNull(idx + 1) else null
     }
 
-    private fun requestPlayerJson(videoId: String): String? = runCatching {
-        val payload = JSONObject().apply {
+    fun fetchPreview(originalUrl: String): MediaPreview? {
+        val videoId = extractVideoId(originalUrl) ?: return null
+        for (client in DEFAULT_CLIENTS) {
+            val jsonText = requestPlayerJson(videoId, client) ?: continue
+            val preview = parsePlayerResponse(originalUrl, jsonText, client.userAgent) ?: continue
+            val probeUrl = preview.options.firstOrNull { !it.isAudioOnly }?.videoDirectUrl
+                ?: preview.options.firstOrNull()?.audioDirectUrl
+            if (probeUrl != null && isExplicitlyBlocked(probeUrl, client.userAgent)) {
+                continue
+            }
+            return preview
+        }
+        return null
+    }
+
+    internal fun buildPlayerPayload(videoId: String, client: InnertubeClient): String {
+        return JSONObject().apply {
             put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            put("playbackContext", JSONObject().apply {
+                put("contentPlaybackContext", JSONObject().apply {
+                    put("html5Preference", "HTML5_PREF_WANTS")
+                })
+            })
             put("context", JSONObject().apply {
                 put("client", JSONObject().apply {
-                    put("clientName", "ANDROID_VR")
-                    put("clientVersion", "1.60.19")
-                    put("deviceMake", "Oculus")
-                    put("deviceModel", "Quest 3")
-                    put("androidSdkVersion", 32)
+                    put("clientName", client.name)
+                    put("clientVersion", client.clientVersion)
+                    put("deviceMake", client.deviceMake)
+                    put("deviceModel", client.deviceModel)
+                    put("osName", client.osName)
+                    put("osVersion", client.osVersion)
+                    put("userAgent", client.userAgent)
                     put("hl", "en")
                     put("gl", "US")
                 })
             })
         }.toString()
+    }
 
+    private fun requestPlayerJson(videoId: String, client: InnertubeClient): String? = runCatching {
+        val payload = buildPlayerPayload(videoId, client)
         val conn = (URL(INNERTUBE_PLAYER_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 5000
-            readTimeout = 6000
+            connectTimeout = 4000
+            readTimeout = 4500
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", ANDROID_VR_USER_AGENT)
+            setRequestProperty("User-Agent", client.userAgent)
+            setRequestProperty("X-YouTube-Client-Name", client.clientNameHeader)
+            setRequestProperty("X-YouTube-Client-Version", client.clientVersion)
+            setRequestProperty("Origin", YOUTUBE_ORIGIN)
+            setRequestProperty("Connection", "keep-alive")
         }
         try {
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
@@ -82,6 +148,38 @@ object YouTubeFallback {
             conn.disconnect()
         }
     }.getOrNull()
+
+    /**
+     * Quick 1-byte Range GET check to reject clients returning 401/403/404/410 URLs
+     * immediately during fetch rather than failing later when the user clicks Download.
+     * Network timeouts do NOT reject (to preserve compatibility on slow connections).
+     */
+    private fun isExplicitlyBlocked(mediaUrl: String, userAgent: String): Boolean {
+        return runCatching {
+            val conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Range", "bytes=0-0")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+            }
+            try {
+                val code = conn.responseCode
+                if (code == 401 || code == 403 || code == 404 || code == 410) {
+                    return@runCatching true
+                }
+                if (code == 206) {
+                    runCatching { conn.inputStream.use { it.read() } }
+                }
+                false
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
 
     private data class ParsedFormat(
         val itag: String,
@@ -97,7 +195,11 @@ object YouTubeFallback {
         val isMuxed: Boolean
     )
 
-    internal fun parsePlayerResponse(originalUrl: String, jsonText: String): MediaPreview? {
+    internal fun parsePlayerResponse(
+        originalUrl: String,
+        jsonText: String,
+        userAgent: String = VISIONOS_CLIENT.userAgent
+    ): MediaPreview? {
         val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
         val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
         if (!status.equals("OK", ignoreCase = true)) return null
@@ -174,7 +276,7 @@ object YouTubeFallback {
             .distinct()
             .sortedDescending()
 
-        val headers = mapOf("User-Agent" to ANDROID_VR_USER_AGENT)
+        val headers = mapOf("User-Agent" to userAgent)
         val options = mutableListOf<DownloadOption>()
 
         for (h in heights) {

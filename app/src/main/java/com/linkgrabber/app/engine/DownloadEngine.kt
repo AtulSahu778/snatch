@@ -10,10 +10,12 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,9 +25,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
 /**
@@ -38,6 +47,97 @@ object DownloadEngine {
     private val VERSION_PY_REGEX = Regex("""__version__\s*=\s*['"]([^'"]+)['"]""")
     private val YTDLP_TOTAL_REGEX = Regex("""\bof\s+(?:~\s*)?([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)\b""", RegexOption.IGNORE_CASE)
     private val YTDLP_SPEED_REGEX = Regex("""\bat\s+([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)/s\b""", RegexOption.IGNORE_CASE)
+    private val CONTENT_RANGE_TOTAL_REGEX = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+
+    internal const val SMALL_CHUNK_BYTES = 4L * 1024L * 1024L
+    internal const val LARGE_CHUNK_BYTES = 8L * 1024L * 1024L
+    private const val LARGE_FILE_THRESHOLD_BYTES = 32L * 1024L * 1024L
+    private const val PARALLEL_MIN_NON_YT_BYTES = 6L * 1024L * 1024L
+    private const val YT_PARALLEL_WORKERS = 4
+    private const val NON_YT_PARALLEL_WORKERS = 3
+    private const val MAX_CHUNK_RETRIES = 3
+    private const val YT_HTTP_CHUNK_SIZE = "10M"
+
+    internal data class ByteRange(val start: Long, val endInclusive: Long)
+
+    private class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
+
+    internal fun isYouTubeUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host.contains("youtube.com") || host.contains("youtu.be") || host.contains("youtube-nocookie.com")
+    }
+
+    internal fun isGoogleVideoUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host.contains("googlevideo.com")
+    }
+
+    internal fun parseContentRangeTotal(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return -1L
+        val m = CONTENT_RANGE_TOTAL_REGEX.find(contentRange) ?: return -1L
+        return m.groupValues[1].toLongOrNull()?.takeIf { it > 0L } ?: -1L
+    }
+
+    internal fun chunkSizeFor(totalBytes: Long, isGoogleVideo: Boolean): Long {
+        return if (isGoogleVideo && totalBytes >= LARGE_FILE_THRESHOLD_BYTES) {
+            LARGE_CHUNK_BYTES
+        } else {
+            SMALL_CHUNK_BYTES
+        }
+    }
+
+    internal fun maxWorkersFor(totalBytes: Long, isGoogleVideo: Boolean): Int {
+        if (isGoogleVideo) return YT_PARALLEL_WORKERS
+        return if (totalBytes >= PARALLEL_MIN_NON_YT_BYTES) NON_YT_PARALLEL_WORKERS else 1
+    }
+
+    internal fun buildByteRanges(startOffset: Long, totalBytes: Long, chunkSize: Long): List<ByteRange> {
+        if (startOffset >= totalBytes || chunkSize <= 0L) return emptyList()
+        val ranges = mutableListOf<ByteRange>()
+        var cursor = startOffset
+        while (cursor < totalBytes) {
+            val end = minOf(cursor + chunkSize - 1L, totalBytes - 1L)
+            ranges += ByteRange(cursor, end)
+            cursor = end + 1L
+        }
+        return ranges
+    }
+
+    internal fun buildSplitFormatSelector(videoFormatId: String, audioFormatId: String): String =
+        "$videoFormatId,$audioFormatId"
+
+    internal fun resolveRefreshedOption(options: List<DownloadOption>, target: DownloadOption): DownloadOption? {
+        if (options.isEmpty()) return null
+        if (target.isAudioOnly) {
+            return options.firstOrNull { it.isAudioOnly }
+        }
+        options.firstOrNull { !it.isAudioOnly && it.id == target.id }?.let { return it }
+        if (target.height > 0) {
+            options.firstOrNull { !it.isAudioOnly && it.height == target.height }?.let { return it }
+            options.filter { !it.isAudioOnly && it.height in 1..target.height }
+                .maxByOrNull { it.height }
+                ?.let { return it }
+        }
+        return options.firstOrNull { !it.isAudioOnly }
+    }
+
+    internal fun addYouTubeOptimizationArgs(
+        request: YoutubeDLRequest,
+        url: String,
+        hasCookies: Boolean,
+        forDownload: Boolean
+    ) {
+        if (!isYouTubeUrl(url)) return
+        val extractorArgs = if (hasCookies) {
+            "youtube:skip=hls,dash,translated_subs"
+        } else {
+            "youtube:player_skip=configs;skip=hls,dash,translated_subs"
+        }
+        request.addOption("--extractor-args", extractorArgs)
+        if (forDownload) {
+            request.addOption("--http-chunk-size", YT_HTTP_CHUNK_SIZE)
+        }
+    }
 
     private val initMutex = Mutex()
     private val _isReady = MutableStateFlow(false)
@@ -276,16 +376,18 @@ object DownloadEngine {
     }
 
     private fun getVideoInfo(url: String, cookiesPath: String?, cacheDir: File? = null): VideoInfo {
+        val hasCookies = !cookiesPath.isNullOrBlank() && File(cookiesPath).exists()
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--no-check-formats")
             addOption("--socket-timeout", "10")
+            addYouTubeOptimizationArgs(this, url, hasCookies, forDownload = false)
             if (cacheDir != null) {
                 addOption("--cache-dir", cacheDir.absolutePath)
             }
-            if (!cookiesPath.isNullOrBlank() && File(cookiesPath).exists()) {
-                addOption("--cookies", cookiesPath)
+            if (hasCookies) {
+                addOption("--cookies", cookiesPath!!)
             }
         }
         return YoutubeDL.getInstance().getInfo(request)
@@ -547,7 +649,7 @@ object DownloadEngine {
     private suspend fun resolveExactSizes(
         info: VideoInfo,
         options: List<DownloadOption>
-    ): List<DownloadOption> = withTimeoutOrNull(2200L) {
+    ): List<DownloadOption> = withTimeoutOrNull(1500L) {
         coroutineScope {
             val formats = info.formats.orEmpty()
             val headers = info.httpHeaders
@@ -562,6 +664,10 @@ object DownloadEngine {
             options.map { opt ->
                 async(Dispatchers.IO) {
                     if (opt.isSizeExact) return@async opt
+
+                    // Skip slow HEAD/Range probes for googlevideo.com when bitrate size estimate already exists
+                    val hasGoogleVideoUrl = listOfNotNull(opt.videoDirectUrl, opt.audioDirectUrl).any { isGoogleVideoUrl(it) }
+                    if (hasGoogleVideoUrl && opt.estimatedBytes > 0L) return@async opt
 
                     val videoFmt = opt.videoFormatId?.let { id -> formats.firstOrNull { it.formatId == id } }
                     val audioFmt = opt.audioFormatId?.let { id -> formats.firstOrNull { it.formatId == id } }
@@ -696,6 +802,8 @@ object DownloadEngine {
             if (explicitOption?.directMediaUrl != null) {
                 val directUrl = explicitOption.directMediaUrl
                 val rawTitle = preferredTitle?.takeIf { it.isNotBlank() } ?: "Snatch_${System.currentTimeMillis()}"
+                val initStage = if (explicitOption.isAudioOnly) TaskStage.DOWNLOADING_AUDIO else TaskStage.DOWNLOADING_VIDEO
+                onProgress(ExecutionProgress(initStage, "Connecting…", 0, -1L))
                 val resultFile: File
                 val mimeType: String
                 val badge: String
@@ -772,6 +880,8 @@ object DownloadEngine {
                 thumb = preferredThumb
                 chosen = explicitOption
                 onMetadataLoaded(title, duration, thumb)
+                val initStage = if (chosen.isAudioOnly) TaskStage.DOWNLOADING_AUDIO else TaskStage.DOWNLOADING_VIDEO
+                onProgress(ExecutionProgress(initStage, "Connecting…", 0, -1L))
             } else {
                 onProgress(ExecutionProgress(TaskStage.FETCHING, "Fetching media info…", 0, -1L))
                 val fastYt = if (!hasCookies && YouTubeFallback.extractVideoId(url) != null) {
@@ -843,24 +953,49 @@ object DownloadEngine {
             if (chosen.isAudioOnly) {
                 badge = "M4A"
                 val audioDir = File(jobDir, "audio").apply { mkdirs() }
-                val directAudioFile = chosen.audioDirectUrl?.let { directAudioUrl ->
+                val destAudio = File(audioDir, "audio.${chosen.extension.ifBlank { "m4a" }}")
+                var activeOption = chosen
+                var directAudioFile = activeOption.audioDirectUrl?.let { directAudioUrl ->
                     runCatching {
                         downloadDirectUrl(
                             mediaUrl = directAudioUrl,
-                            destFile = File(audioDir, "audio.${chosen.extension.ifBlank { "m4a" }}"),
+                            destFile = destAudio,
                             stage = TaskStage.DOWNLOADING_AUDIO,
                             stageLabel = "Downloading audio",
-                            headers = chosen.directHeaders,
+                            headers = activeOption.directHeaders,
                             isCancelled = isCancelled,
                             onProgress = onProgress
                         )
                     }.getOrNull()
                 }
                 if (isCancelled()) throw YoutubeDL.CanceledException()
+                if (directAudioFile == null && !hasCookies && isYouTubeUrl(url)) {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Refreshing stream link…", 0, -1L))
+                    val refreshed = YouTubeFallback.fetchPreview(url)
+                        ?.let { resolveRefreshedOption(it.options, chosen) }
+                    if (refreshed?.audioDirectUrl != null) {
+                        activeOption = refreshed
+                        directAudioFile = runCatching {
+                            downloadDirectUrl(
+                                mediaUrl = refreshed.audioDirectUrl,
+                                destFile = destAudio,
+                                stage = TaskStage.DOWNLOADING_AUDIO,
+                                stageLabel = "Downloading audio",
+                                headers = refreshed.directHeaders,
+                                isCancelled = isCancelled,
+                                onProgress = onProgress
+                            )
+                        }.getOrNull()
+                    }
+                }
+                if (isCancelled()) throw YoutubeDL.CanceledException()
+                if (directAudioFile == null) {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Re-fetching with yt-dlp…", 0, -1L))
+                }
                 finalFile = directAudioFile ?: downloadSingleStream(
                     context = context,
                     url = url,
-                    formatSelector = buildSingleStreamSelector(chosen.audioFormatId, chosen.fallbackSelector),
+                    formatSelector = buildSingleStreamSelector(activeOption.audioFormatId, activeOption.fallbackSelector),
                     outputTemplate = File(audioDir, "audio.%(ext)s").absolutePath,
                     processId = "${jobId}_audio",
                     cookiesPath = cookiesPath,
@@ -869,74 +1004,84 @@ object DownloadEngine {
                     isCancelled = isCancelled,
                     onProgress = onProgress
                 )
-                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { chosen.extension }, isAudioOnly = true)
+                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { activeOption.extension }, isAudioOnly = true)
             } else if (chosen.isSplitMux && chosen.videoFormatId != null && chosen.audioFormatId != null) {
                 badge = "${chosen.height}p MP4"
                 val vidDir = File(jobDir, "vid").apply { mkdirs() }
                 val audDir = File(jobDir, "aud").apply { mkdirs() }
+                var activeOption = chosen
 
-                val directPair = if (chosen.videoDirectUrl != null && chosen.audioDirectUrl != null) {
-                    runCatching {
+                suspend fun tryDirectSplit(opt: DownloadOption): Pair<File, File>? {
+                    val vUrl = opt.videoDirectUrl ?: return null
+                    val aUrl = opt.audioDirectUrl ?: return null
+                    val tracker = SplitProgressTracker(
+                        stage = TaskStage.DOWNLOADING_VIDEO,
+                        stageLabel = "Downloading video",
+                        onProgress = onProgress
+                    )
+                    return runCatching {
                         coroutineScope {
                             val audTask = async(Dispatchers.IO) {
                                 downloadDirectUrl(
-                                    mediaUrl = chosen.audioDirectUrl,
+                                    mediaUrl = aUrl,
                                     destFile = File(audDir, "audio_stream.m4a"),
                                     stage = TaskStage.DOWNLOADING_AUDIO,
                                     stageLabel = "Downloading audio",
-                                    headers = chosen.directHeaders,
+                                    headers = opt.directHeaders,
                                     isCancelled = isCancelled,
-                                    onProgress = { /* report primary video progress */ }
+                                    onProgress = {},
+                                    onByteProgress = { done, total -> tracker.updateAudio(done, total) }
                                 )
                             }
                             val vidTask = async(Dispatchers.IO) {
                                 downloadDirectUrl(
-                                    mediaUrl = chosen.videoDirectUrl,
+                                    mediaUrl = vUrl,
                                     destFile = File(vidDir, "video_stream.mp4"),
                                     stage = TaskStage.DOWNLOADING_VIDEO,
                                     stageLabel = "Downloading video",
-                                    headers = chosen.directHeaders,
+                                    headers = opt.directHeaders,
                                     isCancelled = isCancelled,
-                                    onProgress = onProgress
+                                    onProgress = {},
+                                    onByteProgress = { done, total -> tracker.updateVideo(done, total) }
                                 )
                             }
                             vidTask.await() to audTask.await()
                         }
                     }.getOrNull()
-                } else null
+                }
 
+                var directPair = tryDirectSplit(activeOption)
                 if (isCancelled()) throw YoutubeDL.CanceledException()
 
-                val (videoFile, audioFile) = directPair ?: coroutineScope {
-                    val audTask = async(Dispatchers.IO) {
-                        downloadSingleStream(
-                            context = context,
-                            url = url,
-                            formatSelector = chosen.audioFormatId,
-                            outputTemplate = File(audDir, "audio_stream.%(ext)s").absolutePath,
-                            processId = "${jobId}_aud",
-                            cookiesPath = cookiesPath,
-                            stage = TaskStage.DOWNLOADING_AUDIO,
-                            stageLabel = "Downloading audio",
-                            isCancelled = isCancelled,
-                            onProgress = { /* avoid jitter against video progress */ }
-                        )
+                if (directPair == null && !hasCookies && isYouTubeUrl(url)) {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Refreshing stream link…", 0, -1L))
+                    val refreshed = YouTubeFallback.fetchPreview(url)
+                        ?.let { resolveRefreshedOption(it.options, chosen) }
+                    if (refreshed != null && refreshed.isSplitMux &&
+                        refreshed.videoDirectUrl != null && refreshed.audioDirectUrl != null
+                    ) {
+                        activeOption = refreshed
+                        directPair = tryDirectSplit(refreshed)
                     }
-                    val vidTask = async(Dispatchers.IO) {
-                        downloadSingleStream(
-                            context = context,
-                            url = url,
-                            formatSelector = chosen.videoFormatId,
-                            outputTemplate = File(vidDir, "video_stream.%(ext)s").absolutePath,
-                            processId = "${jobId}_vid",
-                            cookiesPath = cookiesPath,
-                            stage = TaskStage.DOWNLOADING_VIDEO,
-                            stageLabel = "Downloading video",
-                            isCancelled = isCancelled,
-                            onProgress = onProgress
-                        )
-                    }
-                    vidTask.await() to audTask.await()
+                }
+                if (isCancelled()) throw YoutubeDL.CanceledException()
+
+                val (videoFile, audioFile) = directPair ?: run {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Re-fetching with yt-dlp…", 0, -1L))
+                    val splitDir = File(jobDir, "split").apply { mkdirs() }
+                    val vId = activeOption.videoFormatId ?: chosen.videoFormatId!!
+                    val aId = activeOption.audioFormatId ?: chosen.audioFormatId!!
+                    downloadSplitStreams(
+                        context = context,
+                        url = url,
+                        videoFormatId = vId,
+                        audioFormatId = aId,
+                        splitDir = splitDir,
+                        processId = "${jobId}_split",
+                        cookiesPath = cookiesPath,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress
+                    )
                 }
                 if (isCancelled()) throw YoutubeDL.CanceledException()
 
@@ -955,7 +1100,7 @@ object DownloadEngine {
                     downloadSingleStream(
                         context = context,
                         url = url,
-                        formatSelector = chosen.fallbackSelector,
+                        formatSelector = activeOption.fallbackSelector,
                         outputTemplate = File(fbDir, "fallback.%(ext)s").absolutePath,
                         processId = "${jobId}_fb",
                         cookiesPath = cookiesPath,
@@ -965,28 +1110,53 @@ object DownloadEngine {
                         onProgress = onProgress
                     )
                 }
-                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { chosen.extension }, isAudioOnly = false)
+                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { activeOption.extension }, isAudioOnly = false)
             } else {
                 badge = if (chosen.height > 0) "${chosen.height}p MP4" else "MP4"
                 val singleDir = File(jobDir, "single").apply { mkdirs() }
-                val directSingleFile = chosen.videoDirectUrl?.let { directVideoUrl ->
+                val destSingle = File(singleDir, "video.${chosen.extension.ifBlank { "mp4" }}")
+                var activeOption = chosen
+                var directSingleFile = activeOption.videoDirectUrl?.let { directVideoUrl ->
                     runCatching {
                         downloadDirectUrl(
                             mediaUrl = directVideoUrl,
-                            destFile = File(singleDir, "video.${chosen.extension.ifBlank { "mp4" }}"),
+                            destFile = destSingle,
                             stage = TaskStage.DOWNLOADING_VIDEO,
                             stageLabel = "Downloading video",
-                            headers = chosen.directHeaders,
+                            headers = activeOption.directHeaders,
                             isCancelled = isCancelled,
                             onProgress = onProgress
                         )
                     }.getOrNull()
                 }
                 if (isCancelled()) throw YoutubeDL.CanceledException()
+                if (directSingleFile == null && !hasCookies && isYouTubeUrl(url)) {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Refreshing stream link…", 0, -1L))
+                    val refreshed = YouTubeFallback.fetchPreview(url)
+                        ?.let { resolveRefreshedOption(it.options, chosen) }
+                    if (refreshed?.videoDirectUrl != null) {
+                        activeOption = refreshed
+                        directSingleFile = runCatching {
+                            downloadDirectUrl(
+                                mediaUrl = refreshed.videoDirectUrl,
+                                destFile = destSingle,
+                                stage = TaskStage.DOWNLOADING_VIDEO,
+                                stageLabel = "Downloading video",
+                                headers = refreshed.directHeaders,
+                                isCancelled = isCancelled,
+                                onProgress = onProgress
+                            )
+                        }.getOrNull()
+                    }
+                }
+                if (isCancelled()) throw YoutubeDL.CanceledException()
+                if (directSingleFile == null) {
+                    onProgress(ExecutionProgress(TaskStage.FETCHING, "Re-fetching with yt-dlp…", 0, -1L))
+                }
                 finalFile = directSingleFile ?: downloadSingleStream(
                     context = context,
                     url = url,
-                    formatSelector = buildSingleStreamSelector(chosen.videoFormatId, chosen.fallbackSelector),
+                    formatSelector = buildSingleStreamSelector(activeOption.videoFormatId, activeOption.fallbackSelector),
                     outputTemplate = File(singleDir, "video.%(ext)s").absolutePath,
                     processId = "${jobId}_single",
                     cookiesPath = cookiesPath,
@@ -995,7 +1165,7 @@ object DownloadEngine {
                     isCancelled = isCancelled,
                     onProgress = onProgress
                 )
-                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { chosen.extension }, isAudioOnly = false)
+                mimeType = mimeTypeForExtension(finalFile.extension.ifBlank { activeOption.extension }, isAudioOnly = false)
             }
 
             if (isCancelled()) throw YoutubeDL.CanceledException()
@@ -1038,7 +1208,7 @@ object DownloadEngine {
         }
     }
 
-    private fun executeInstagramPreview(
+    private suspend fun executeInstagramPreview(
         context: Context,
         igPreview: MediaPreview,
         preset: DownloadPreset,
@@ -1216,6 +1386,124 @@ object DownloadEngine {
         }
     }
 
+    private class SplitProgressTracker(
+        private val stage: TaskStage,
+        private val stageLabel: String,
+        private val onProgress: (ExecutionProgress) -> Unit
+    ) {
+        private val startMs = System.currentTimeMillis()
+        private val videoDone = AtomicLong(0L)
+        private val videoTotal = AtomicLong(0L)
+        private val audioDone = AtomicLong(0L)
+        private val audioTotal = AtomicLong(0L)
+        private val lastReportMs = AtomicLong(0L)
+        private val emittedFirstByte = AtomicBoolean(false)
+
+        fun updateVideo(done: Long, total: Long) {
+            videoDone.set(done)
+            if (total > 0L) videoTotal.set(total)
+            emitIfDue(done)
+        }
+
+        fun updateAudio(done: Long, total: Long) {
+            audioDone.set(done)
+            if (total > 0L) audioTotal.set(total)
+            emitIfDue(done)
+        }
+
+        private fun emitIfDue(latestStreamBytes: Long) {
+            val done = videoDone.get() + audioDone.get()
+            if (done <= 0L && latestStreamBytes <= 0L) return
+            val nowMs = System.currentTimeMillis()
+            val first = emittedFirstByte.compareAndSet(false, true)
+            val prev = lastReportMs.get()
+            if (!first && nowMs - prev < 250L) return
+            if (!first && !lastReportMs.compareAndSet(prev, nowMs)) return
+            if (first) lastReportMs.set(nowMs)
+
+            val vTot = videoTotal.get()
+            val aTot = audioTotal.get()
+            val total = if (vTot > 0L && aTot > 0L) vTot + aTot else maxOf(vTot, aTot)
+            val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
+            val bytesPerSec = (done * 1000L) / elapsedMs
+            val speedPart = if (bytesPerSec > 0L) "${UrlExtractor.formatBytes(bytesPerSec)}/s" else null
+
+            if (total > 0L) {
+                val pct = ((done * 94L) / total).toInt().coerceIn(1, 94)
+                val etaSec = if (bytesPerSec > 0L && total > done) (total - done) / bytesPerSec else -1L
+                val sizePart = "${UrlExtractor.formatBytes(done)} / ${UrlExtractor.formatBytes(total)}"
+                val msg = listOfNotNull("$stageLabel $pct%", speedPart, sizePart).joinToString(" • ")
+                onProgress(ExecutionProgress(stage, msg, pct, etaSec))
+            } else {
+                val msg = listOfNotNull("$stageLabel…", speedPart, UrlExtractor.formatBytes(done)).joinToString(" • ")
+                onProgress(ExecutionProgress(stage, msg, 0, -1L))
+            }
+        }
+    }
+
+    /**
+     * Downloads separate video + audio formats in a SINGLE yt-dlp invocation using comma
+     * format syntax (`-f videoId,audioId`) so Python cold-start and YouTube extraction
+     * run only once instead of twice.
+     */
+    private suspend fun downloadSplitStreams(
+        context: Context,
+        url: String,
+        videoFormatId: String,
+        audioFormatId: String,
+        splitDir: File,
+        processId: String,
+        cookiesPath: String?,
+        isCancelled: () -> Boolean,
+        onProgress: (ExecutionProgress) -> Unit
+    ): Pair<File, File> {
+        if (isCancelled()) throw YoutubeDL.CanceledException()
+        ensureInitialized(context)
+        activeProcessIds.add(processId)
+        val hasCookies = !cookiesPath.isNullOrBlank() && File(cookiesPath).exists()
+        val cacheDir = File(context.applicationContext.cacheDir, "ytdlp_cache").apply { mkdirs() }
+        val outputTemplate = File(splitDir, "stream_%(format_id)s.%(ext)s").absolutePath
+
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--no-playlist")
+            addOption("--no-warnings")
+            addOption("--no-mtime")
+            addOption("--no-check-formats")
+            addOption("--concurrent-fragments", "4")
+            addOption("--socket-timeout", "10")
+            addOption("--retries", "3")
+            addOption("--fragment-retries", "3")
+            addOption("--cache-dir", cacheDir.absolutePath)
+            addYouTubeOptimizationArgs(this, url, hasCookies, forDownload = true)
+            addOption("-f", buildSplitFormatSelector(videoFormatId, audioFormatId))
+            addOption("-o", outputTemplate)
+            if (hasCookies) {
+                addOption("--cookies", cookiesPath!!)
+            }
+        }
+
+        try {
+            YoutubeDL.getInstance().execute(request, processId, true) { progress, eta, line ->
+                val pct = if (progress >= 0f) progress.toInt().coerceIn(0, 99) else 0
+                val msg = formatYtdlpProgressMessage("Downloading stream", progress, line.orEmpty())
+                onProgress(ExecutionProgress(TaskStage.DOWNLOADING_VIDEO, msg, pct, eta))
+            }
+        } finally {
+            activeProcessIds.remove(processId)
+        }
+
+        val files = splitDir.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+            .orEmpty()
+        val videoFile = files.firstOrNull { it.nameWithoutExtension == "stream_$videoFormatId" }
+            ?: files.maxByOrNull { it.length() }
+            ?: throw IllegalStateException("Downloaded video stream missing")
+        val audioFile = files.firstOrNull { it.nameWithoutExtension == "stream_$audioFormatId" && it != videoFile }
+            ?: files.firstOrNull { it != videoFile }
+            ?: throw IllegalStateException("Downloaded audio stream missing")
+        return videoFile to audioFile
+    }
+
     private suspend fun downloadSingleStream(
         context: Context,
         url: String,
@@ -1231,6 +1519,7 @@ object DownloadEngine {
         if (isCancelled()) throw YoutubeDL.CanceledException()
         ensureInitialized(context)
         activeProcessIds.add(processId)
+        val hasCookies = !cookiesPath.isNullOrBlank() && File(cookiesPath).exists()
         val cacheDir = File(context.applicationContext.cacheDir, "ytdlp_cache").apply { mkdirs() }
 
         val request = YoutubeDLRequest(url).apply {
@@ -1243,10 +1532,11 @@ object DownloadEngine {
             addOption("--retries", "3")
             addOption("--fragment-retries", "3")
             addOption("--cache-dir", cacheDir.absolutePath)
+            addYouTubeOptimizationArgs(this, url, hasCookies, forDownload = true)
             addOption("-f", formatSelector)
             addOption("-o", outputTemplate)
-            if (!cookiesPath.isNullOrBlank() && File(cookiesPath).exists()) {
-                addOption("--cookies", cookiesPath)
+            if (hasCookies) {
+                addOption("--cookies", cookiesPath!!)
             }
         }
 
@@ -1267,35 +1557,238 @@ object DownloadEngine {
             ?: throw IllegalStateException("Downloaded file missing in ${parent.name}")
     }
 
-    private fun downloadDirectUrl(
+    private suspend fun downloadDirectUrl(
         mediaUrl: String,
         destFile: File,
         stage: TaskStage,
         stageLabel: String,
         headers: Map<String, String>? = null,
         isCancelled: () -> Boolean,
-        onProgress: (ExecutionProgress) -> Unit
+        onProgress: (ExecutionProgress) -> Unit,
+        onByteProgress: ((downloaded: Long, total: Long) -> Unit)? = null
     ): File {
-        val conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10000
-            readTimeout = 15000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", headers?.get("User-Agent") ?: "Mozilla/5.0")
-            headers?.forEach { (k, v) ->
-                if (!k.equals("User-Agent", ignoreCase = true)) setRequestProperty(k, v)
+        destFile.parentFile?.mkdirs()
+        if (destFile.exists()) destFile.delete()
+
+        val isGoogleVideo = isGoogleVideoUrl(mediaUrl)
+        val firstChunkEnd = SMALL_CHUNK_BYTES - 1L
+        val startMs = System.currentTimeMillis()
+        val totalDownloaded = AtomicLong(0L)
+        val lastReportMs = AtomicLong(0L)
+        val emittedFirstByte = AtomicBoolean(false)
+
+        fun reportBytes(done: Long, total: Long, force: Boolean = false) {
+            onByteProgress?.invoke(done, total)
+            if (onByteProgress != null) return
+            val nowMs = System.currentTimeMillis()
+            val first = done > 0L && emittedFirstByte.compareAndSet(false, true)
+            val prev = lastReportMs.get()
+            if (!force && !first && nowMs - prev < 250L) return
+            if (!force && !first && !lastReportMs.compareAndSet(prev, nowMs)) return
+            lastReportMs.set(nowMs)
+
+            val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
+            val bytesPerSec = (done * 1000L) / elapsedMs
+            val speedPart = if (bytesPerSec > 0L) "${UrlExtractor.formatBytes(bytesPerSec)}/s" else null
+
+            if (total > 0L) {
+                if (done <= 0L) {
+                    val msg = "$stageLabel… • ${UrlExtractor.formatBytes(total)}"
+                    onProgress(ExecutionProgress(stage, msg, 0, -1L))
+                } else {
+                    val pct = ((done * 94L) / total).toInt().coerceIn(1, 94)
+                    val etaSec = if (bytesPerSec > 0L && total > done) (total - done) / bytesPerSec else -1L
+                    val sizePart = "${UrlExtractor.formatBytes(done)} / ${UrlExtractor.formatBytes(total)}"
+                    val msg = listOfNotNull("$stageLabel $pct%", speedPart, sizePart).joinToString(" • ")
+                    onProgress(ExecutionProgress(stage, msg, pct, etaSec))
+                }
+            } else {
+                val donePart = if (done > 0L) UrlExtractor.formatBytes(done) else null
+                val msg = listOfNotNull("$stageLabel…", speedPart, donePart).joinToString(" • ")
+                onProgress(ExecutionProgress(stage, msg, 0, -1L))
             }
         }
-        try {
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("HTTP ${conn.responseCode} downloading media")
+
+        fun openConn(rangeHeader: String?): HttpURLConnection {
+            return (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 10000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", headers?.get("User-Agent") ?: "Mozilla/5.0")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+                headers?.forEach { (k, v) ->
+                    if (!k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Accept-Encoding", ignoreCase = true) &&
+                        !k.equals("Range", ignoreCase = true)
+                    ) {
+                        setRequestProperty(k, v)
+                    }
+                }
+                if (rangeHeader != null) {
+                    setRequestProperty("Range", rangeHeader)
+                }
             }
-            val total = conn.contentLengthLong
-            var copied = 0L
-            var lastReportedPct = -1
-            var lastReportMs = 0L
-            val startMs = System.currentTimeMillis()
+        }
+
+        // Open chunk 0 directly with Range header — zero wasted HEAD probe round-trip.
+        var initialConn = openConn("bytes=0-$firstChunkEnd")
+        try {
+            var code = initialConn.responseCode
+            if (code == 416) {
+                initialConn.disconnect()
+                initialConn = openConn(null)
+                code = initialConn.responseCode
+            }
+            if (code == 401 || code == 403 || code == 404 || code == 410) {
+                throw HttpStatusException(code, "HTTP $code downloading media")
+            }
+            if (code !in 200..299) {
+                throw HttpStatusException(code, "HTTP $code downloading media")
+            }
+
+            if (code == 206) {
+                val total = parseContentRangeTotal(initialConn.getHeaderField("Content-Range"))
+                if (total > 0L) {
+                    reportBytes(0L, total, force = true)
+                    val chunk0End = minOf(firstChunkEnd, total - 1L)
+                    RandomAccessFile(destFile, "rw").use { raf ->
+                        raf.setLength(total)
+                        val channel = raf.channel
+                        val remaining = if (chunk0End + 1L < total) {
+                            val nextChunkSize = chunkSizeFor(total, isGoogleVideo)
+                            buildByteRanges(chunk0End + 1L, total, nextChunkSize)
+                        } else {
+                            emptyList()
+                        }
+                        val queue = ConcurrentLinkedQueue(remaining)
+                        val workers = maxWorkersFor(total, isGoogleVideo)
+
+                        coroutineScope {
+                            suspend fun downloadChunkWithRetry(range: ByteRange) {
+                                var cursor = range.start
+                                var attempt = 0
+                                val buf = ByteArray(128 * 1024)
+                                while (cursor <= range.endInclusive) {
+                                    if (isCancelled() || Thread.currentThread().isInterrupted) {
+                                        throw YoutubeDL.CanceledException()
+                                    }
+                                    try {
+                                        val conn = openConn("bytes=$cursor-${range.endInclusive}")
+                                        try {
+                                            val rCode = conn.responseCode
+                                            if (rCode == 401 || rCode == 403 || rCode == 404 || rCode == 410) {
+                                                throw HttpStatusException(rCode, "HTTP $rCode downloading chunk")
+                                            }
+                                            if (rCode !in 200..299) {
+                                                throw IOException("HTTP $rCode downloading chunk")
+                                            }
+                                            val expected = (range.endInclusive - cursor) + 1L
+                                            var chunkRead = 0L
+                                            conn.inputStream.use { input ->
+                                                while (chunkRead < expected) {
+                                                    if (isCancelled() || Thread.currentThread().isInterrupted) {
+                                                        throw YoutubeDL.CanceledException()
+                                                    }
+                                                    val toRead = minOf(buf.size.toLong(), expected - chunkRead).toInt()
+                                                    val read = input.read(buf, 0, toRead)
+                                                    if (read <= 0) break
+                                                    val bb = ByteBuffer.wrap(buf, 0, read)
+                                                    var writePos = cursor
+                                                    while (bb.hasRemaining()) {
+                                                        writePos += channel.write(bb, writePos)
+                                                    }
+                                                    cursor += read
+                                                    chunkRead += read
+                                                    val done = totalDownloaded.addAndGet(read.toLong())
+                                                    reportBytes(done, total)
+                                                }
+                                            }
+                                            if (chunkRead < expected) {
+                                                throw IOException("Truncated chunk ($chunkRead/$expected)")
+                                            }
+                                        } finally {
+                                            conn.disconnect()
+                                        }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (ce: YoutubeDL.CanceledException) {
+                                        throw ce
+                                    } catch (hse: HttpStatusException) {
+                                        throw hse
+                                    } catch (ioe: IOException) {
+                                        attempt++
+                                        if (attempt > MAX_CHUNK_RETRIES) throw ioe
+                                        delay(200L * attempt)
+                                    }
+                                }
+                            }
+
+                            val extraWorkerCount = minOf((workers - 1).coerceAtLeast(0), queue.size)
+                            val workerJobs = (0 until extraWorkerCount).map {
+                                async(Dispatchers.IO) {
+                                    while (true) {
+                                        val next = queue.poll() ?: break
+                                        downloadChunkWithRetry(next)
+                                    }
+                                }
+                            }
+
+                            // Stream chunk 0 on the already-open initial connection in parallel with workers.
+                            val buf = ByteArray(128 * 1024)
+                            var chunk0Cursor = 0L
+                            val chunk0Expected = chunk0End + 1L
+                            var chunk0Err: IOException? = null
+                            try {
+                                initialConn.inputStream.use { input ->
+                                    while (chunk0Cursor < chunk0Expected) {
+                                        if (isCancelled() || Thread.currentThread().isInterrupted) {
+                                            throw YoutubeDL.CanceledException()
+                                        }
+                                        val toRead = minOf(buf.size.toLong(), chunk0Expected - chunk0Cursor).toInt()
+                                        val read = input.read(buf, 0, toRead)
+                                        if (read <= 0) break
+                                        val bb = ByteBuffer.wrap(buf, 0, read)
+                                        var writePos = chunk0Cursor
+                                        while (bb.hasRemaining()) {
+                                            writePos += channel.write(bb, writePos)
+                                        }
+                                        chunk0Cursor += read
+                                        val done = totalDownloaded.addAndGet(read.toLong())
+                                        reportBytes(done, total)
+                                    }
+                                }
+                                if (chunk0Cursor < chunk0Expected) {
+                                    chunk0Err = IOException("Truncated initial chunk ($chunk0Cursor/$chunk0Expected)")
+                                }
+                            } catch (ioe: IOException) {
+                                chunk0Err = ioe
+                            } finally {
+                                initialConn.disconnect()
+                            }
+
+                            if (chunk0Err != null) {
+                                downloadChunkWithRetry(ByteRange(chunk0Cursor, chunk0End))
+                            }
+
+                            // Help drain any remaining chunks.
+                            while (true) {
+                                val next = queue.poll() ?: break
+                                downloadChunkWithRetry(next)
+                            }
+                            workerJobs.awaitAll()
+                        }
+                    }
+                    reportBytes(totalDownloaded.get(), total, force = true)
+                    return destFile
+                }
+            }
+
+            // Fallback: server responded 200 OK (ignored Range) or omitted Content-Range total.
+            val total = initialConn.contentLengthLong
+            if (total > 0L) reportBytes(0L, total, force = true)
             val buf = ByteArray(128 * 1024)
-            conn.inputStream.use { input ->
+            initialConn.inputStream.use { input ->
                 destFile.outputStream().use { out ->
                     while (true) {
                         if (isCancelled() || Thread.currentThread().isInterrupted) {
@@ -1304,35 +1797,18 @@ object DownloadEngine {
                         val read = input.read(buf)
                         if (read <= 0) break
                         out.write(buf, 0, read)
-                        copied += read
-                        val nowMs = System.currentTimeMillis()
-                        if (total > 0L) {
-                            val pct = ((copied * 94L) / total).toInt().coerceIn(0, 94)
-                            if (pct != lastReportedPct && (nowMs - lastReportMs >= 250L || pct == 94)) {
-                                lastReportedPct = pct
-                                lastReportMs = nowMs
-                                val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
-                                val bytesPerSec = (copied * 1000L) / elapsedMs
-                                val etaSec = if (bytesPerSec > 0L && total > copied) (total - copied) / bytesPerSec else -1L
-                                val speedPart = if (bytesPerSec > 0L) "${UrlExtractor.formatBytes(bytesPerSec)}/s" else null
-                                val sizePart = "${UrlExtractor.formatBytes(copied)} / ${UrlExtractor.formatBytes(total)}"
-                                val msg = listOfNotNull("$stageLabel $pct%", speedPart, sizePart).joinToString(" • ")
-                                onProgress(ExecutionProgress(stage, msg, pct, etaSec))
-                            }
-                        } else if (nowMs - lastReportMs >= 350L) {
-                            lastReportMs = nowMs
-                            val elapsedMs = (nowMs - startMs).coerceAtLeast(1L)
-                            val bytesPerSec = (copied * 1000L) / elapsedMs
-                            val speedPart = if (bytesPerSec > 0L) "${UrlExtractor.formatBytes(bytesPerSec)}/s" else null
-                            val msg = listOfNotNull("$stageLabel…", speedPart, UrlExtractor.formatBytes(copied)).joinToString(" • ")
-                            onProgress(ExecutionProgress(stage, msg, 0, -1L))
-                        }
+                        val done = totalDownloaded.addAndGet(read.toLong())
+                        reportBytes(done, total)
                     }
                 }
             }
+            if (total > 0L) reportBytes(totalDownloaded.get(), total, force = true)
             return destFile
+        } catch (t: Throwable) {
+            runCatching { destFile.delete() }
+            throw t
         } finally {
-            conn.disconnect()
+            runCatching { initialConn.disconnect() }
         }
     }
 
